@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -26,23 +28,39 @@ import (
 	tsnetstack "tailscale.com/wgengine/netstack"
 )
 
-const (
-	tcpLinger   = 30 * time.Second
-	dialTimeout = 15 * time.Second
-	udpIdle     = 2 * time.Minute
-	mtu         = 1280
+var (
+	dialTimeout = must(time.ParseDuration(env("DIAL_TIMEOUT", "15s")))
+	tcpLinger   = must(time.ParseDuration(env("TCP_LINGER", "30s")))
+	udpIdle     = must(time.ParseDuration(env("UDP_IDLE", "2m")))
+	mtu         = must(strconv.Atoi(env("MTU", "1200")))
+	configPath  = env("WG_CONFIG", "/config/wg.conf")
+	hostname    = env("TS_HOSTNAME", "exitvpn")
+	stateDir    = env("STATE_DIR", "/data")
 )
+
+func env(name, fallback string) string {
+	return cmp.Or(os.Getenv(name), fallback)
+}
+
+func must[T any](value T, err error) T {
+	if err != nil {
+		log.Fatal(err)
+	}
+	return value
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	vpn, err := dialVPN("/config/wg.conf")
+	os.Setenv("TS_DEBUG_MTU", strconv.Itoa(mtu))
+
+	vpn, err := dialVPN()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	srv := &tsnet.Server{Dir: "/data", Hostname: "exitvpn"}
+	srv := &tsnet.Server{Dir: stateDir, Hostname: hostname}
 	defer srv.Close()
 	if err := serve(ctx, srv, vpn); err != nil {
 		log.Fatal(err)
@@ -52,8 +70,8 @@ func main() {
 	<-ctx.Done()
 }
 
-func dialVPN(path string) (*netstack.Net, error) {
-	data, err := os.ReadFile(path)
+func dialVPN() (*netstack.Net, error) {
+	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
 	}
@@ -64,13 +82,10 @@ func dialVPN(path string) (*netstack.Net, error) {
 		conf[strings.TrimSpace(key)] = strings.TrimSpace(value)
 	}
 
-	var addrs []netip.Addr
-	for address := range strings.SplitSeq(conf["Address"], ",") {
-		prefix, err := netip.ParsePrefix(strings.TrimSpace(address))
-		if err != nil {
-			return nil, err
-		}
-		addrs = append(addrs, prefix.Addr())
+	ip, _, _ := strings.Cut(conf["Address"], "/")
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return nil, err
 	}
 
 	endpoint, err := net.ResolveUDPAddr("udp", conf["Endpoint"])
@@ -78,7 +93,7 @@ func dialVPN(path string) (*netstack.Net, error) {
 		return nil, err
 	}
 
-	tun, vpn, err := netstack.CreateNetTUN(addrs, nil, mtu)
+	tun, vpn, err := netstack.CreateNetTUN([]netip.Addr{addr}, nil, mtu)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +103,7 @@ func dialVPN(path string) (*netstack.Net, error) {
 		uapi += fmt.Sprintf("preshared_key=%s\n", keyHex(psk))
 	}
 
-	uapi += fmt.Sprintf("endpoint=%s\npersistent_keepalive_interval=15\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\n", endpoint)
+	uapi += fmt.Sprintf("endpoint=%s\npersistent_keepalive_interval=15\nallowed_ip=0.0.0.0/0\n", endpoint)
 	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, ""))
 	if err := dev.IpcSet(uapi); err != nil {
 		return nil, err
